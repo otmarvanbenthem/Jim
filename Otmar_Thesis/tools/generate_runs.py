@@ -6,7 +6,7 @@ For every (detector, SNR) pair the script
   3. writes a SLURM job file that runs it (and optionally submits it).
  
 Naming (config, job, output directory and slurm log all share one stem):
-  {detector}_{fast likelihood}_{fast likelihood parameters}_{sampler}_{sampler parameters}_{f_min}_{f_max}_{network snr}
+  {detector}_{fast likelihood}_{fast likelihood parameters}_{sampler}_{sampler parameters}_{f_min}_{f_max}_{M_c}_{network snr}
   config : <stem>.toml
   job    : <stem>.sh
   outdir : <stem>/
@@ -36,6 +36,7 @@ from jimgw.core.single_event.waveform import RippleIMRPhenomD_NRTidalv2
 # Each key is a path of (section, ..., key).
 # ---------------------------------------------------------------------------
 KEY_D_L = ("data", "injection_parameters", "d_L")
+KEY_M_C = ("data", "injection_parameters", "M_c")
 KEY_DETECTOR = ("data", "detectors")
 KEY_OUTDIR = ("output", "dir")
  
@@ -313,6 +314,7 @@ def make_stem(cfg, detector, snr):
         _sampler_params(cfg),
         f"{fmt_num(f_min)}_Hz",
         f"{fmt_num(f_max)}_Hz",
+        f"Mc_{fmt_num(_get(cfg, KEY_M_C))}",
         f"snr_{fmt_num(snr)}",
     ]
     return "_".join(p for p in parts if p)
