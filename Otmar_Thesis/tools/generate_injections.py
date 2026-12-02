@@ -1,22 +1,6 @@
 """Generate N Jim config (.toml) files with random injection values.
 
 Everything is copied from the template config, except
-  [data.injection_parameters]  every value is drawn uniformly from its [prior] range,
-                               with a margin cut off both sides (default 10% of the width):
-                               [min + margin*(max-min), max - margin*(max-min)]
-                               t_c and d_L are NOT drawn, they keep the template value.
-  [output] dir                 <outdir_data>/<config name>
-
-Config name: inj_<index>_Mc_<M_c>.toml
-
-Example:
-  python generate_injections.py --input template.toml --n 20 \\
-      --outdir_config injections --outdir_data data --margin 0.1 --seed 1
-"""
-
-"""Generate N Jim config (.toml) files with random injection values.
-
-Everything is copied from the template config, except
   [data.injection_parameters]  every value is drawn from its [prior] distribution (uniform, sine,
                                cosine, power_law), restricted to the range with a margin cut off
                                both sides (default 10% of the width):
@@ -24,7 +8,11 @@ Everything is copied from the template config, except
                                t_c and d_L are NOT drawn, they keep the template value.
   [output] dir                 <outdir_data>/<config name>
 
-Config name: inj_<index>_Mc_<M_c>.toml
+Config name (read from the template, so it matches what is run). Same naming as generate_runs.py,
+with 'template_' in front and no SNR (generate_runs.py adds it):
+  template_{detector}_{fast likelihood}_{its params}_{sampler}_{sampler params}_{f_min}_Hz_{f_max}_Hz_Mc_{M_c}.toml
+  e.g. template_ET_2L_mult_SwiG_n_live_2000_n_delete_frac_0_5_num_inner_steps_per_dim_1_num_gibbs_sweeps_1_5_Hz_2048_Hz_Mc_1_112247.toml
+A counter (_2, _3, ...) is added if two files would get the same name.
 
 Example:
   python generate_injections.py --input template.toml --n 20 \\
@@ -43,6 +31,10 @@ FIXED = {"t_c", "d_L"}  # injection parameters that keep the template value
 # Priors without min/max in the config: their full range
 IMPLICIT_RANGES = {"sine": (0.0, np.pi), "cosine": (-np.pi / 2, np.pi / 2)}
 DECIMALS = 6  # rounding of the injection values in the config
+# Short names used in the file name (anything not listed keeps its own name)
+LIKELIHOOD_ABBREVIATIONS = {"multiband": "mult", "heterodyne": "rel"}
+SAMPLER_ABBREVIATIONS = {"blackjax-ns-aw": "NS_AW", "blackjax-swig": "SwiG"}
+FAST_LIKELIHOOD_PARAM_LABELS = {"epsilon": "e"}  # key -> short label in the file name
 
 
 def parse_args():
@@ -141,6 +133,41 @@ def set_values(lines, section, values):
             raise KeyError(f"Could not find '{key}' in [{section}].")
 
 
+# ---------------------------------------------------------------------------
+# Naming
+# ---------------------------------------------------------------------------
+def fmt_num(x):
+    """5.0 -> '5', 0.5 -> '0_5', 2000 -> '2000', 'a-b' -> 'a_b'."""
+    if isinstance(x, float) and x.is_integer():
+        x = int(x)
+    if isinstance(x, str):
+        return re.sub(r"[^A-Za-z0-9]+", "_", x).strip("_")
+    return str(x).replace(".", "_").replace("-", "m")
+
+
+def make_stem(cfg, m_c):
+    """template_{detector}_{fast likelihood}_{its params}_{sampler}_{sampler params}_{f_min}_Hz_{f_max}_Hz_Mc_{M_c}
+    Same as the naming of generate_runs.py, with 'template_' in front and without the SNR
+    (generate_runs.py adds it later)."""
+    fast = {k: v for k, v in cfg["likelihood"].items() if isinstance(v, dict)}
+    fast_name, fast_params = next(iter(fast.items()), ("", {}))
+    sampler = cfg["sampler"]
+    parts = [
+        "template",
+        "_".join(cfg["data"]["detectors"]),
+        LIKELIHOOD_ABBREVIATIONS.get(fast_name, fast_name),
+        *[f"{FAST_LIKELIHOOD_PARAM_LABELS.get(k, k)}_{fmt_num(v)}"
+          for k, v in fast_params.items() if not isinstance(v, (dict, list))],
+        SAMPLER_ABBREVIATIONS.get(sampler["type"], fmt_num(sampler["type"])),
+        *[f"{k}_{fmt_num(v)}" for k, v in sampler.items()
+          if k != "type" and not isinstance(v, (dict, list))],
+        f"{fmt_num(cfg['likelihood']['f_min'])}_Hz",
+        f"{fmt_num(cfg['likelihood']['f_max'])}_Hz",
+        f"Mc_{fmt_num(m_c)}",
+    ]
+    return "_".join(p for p in parts if p)
+
+
 def main():
     args = parse_args()
     template = Path(args.input).expanduser()
@@ -155,9 +182,14 @@ def main():
     seed = args.seed if args.seed is not None else int(np.random.default_rng().integers(2**32))
     rng = np.random.default_rng(seed)
 
-    for i in range(1, args.n + 1):
+    for _ in range(args.n):
         injection = draw_injection(cfg, rng, args.margin)
-        stem = f"inj_{i:03d}_Mc_{injection['M_c']:.4f}".replace(".", "_")
+        # never overwrite: add a counter if two files would get the same name
+        base = stem = make_stem(cfg, injection["M_c"])
+        counter = 2
+        while (outdir_config / f"{stem}.toml").exists():
+            stem = f"{base}_{counter}"
+            counter += 1
 
         lines = text.splitlines()
         set_values(lines, "data.injection_parameters", injection)
