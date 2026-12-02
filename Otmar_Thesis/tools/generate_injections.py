@@ -1,35 +1,48 @@
-"""Generate N Jim template configs (.toml) with random injection values.
+"""Generate N Jim config (.toml) files with random injection values.
 
-Everything is copied from the input template except
-  [data.injection_parameters]  drawn at random from the [prior] ranges
-  [sampler]                    set by --sampler / --sampler_param
-  [output] dir                 <outdir_data>/<file name>
+Everything is copied from the template config, except
+  [data.injection_parameters]  every value is drawn uniformly from its [prior] range,
+                               with a margin cut off both sides (default 10% of the width):
+                               [min + margin*(max-min), max - margin*(max-min)]
+                               t_c and d_L are NOT drawn, they keep the template value.
+  [output] dir                 <outdir_data>/<config name>
 
-Each value is drawn uniformly from its prior range with a margin cut off both sides
-(default 10% of the range width): [min + 0.1*(max-min), max - 0.1*(max-min)].
-Exception: d_L keeps the template value (generate_runs.py rescales it to the target SNR).
-
-File name: Mc_{M_c}_{sampler}_{sampler parameters}.toml
+Config name: inj_<index>_Mc_<M_c>.toml
 
 Example:
-  python generate_injections.py --input template.toml --n 20 --outdir_config injections \\
-      --sampler blackjax-swig --sampler_param n_live 4000 --sampler_param num_gibbs_sweeps 2
+  python generate_injections.py --input template.toml --n 20 \\
+      --outdir_config injections --outdir_data data --margin 0.1 --seed 1
+"""
+
+"""Generate N Jim config (.toml) files with random injection values.
+
+Everything is copied from the template config, except
+  [data.injection_parameters]  every value is drawn from its [prior] distribution (uniform, sine,
+                               cosine, power_law), restricted to the range with a margin cut off
+                               both sides (default 10% of the width):
+                               [min + margin*(max-min), max - margin*(max-min)]
+                               t_c and d_L are NOT drawn, they keep the template value.
+  [output] dir                 <outdir_data>/<config name>
+
+Config name: inj_<index>_Mc_<M_c>.toml
+
+Example:
+  python generate_injections.py --input template.toml --n 20 \\
+      --outdir_config injections --outdir_data data --margin 0.1 --seed 1
 """
 
 import argparse
 import json
-import math
-import random
 import re
 import tomllib
 from pathlib import Path
 
-SAMPLER_ABBREVIATIONS = {"blackjax-ns-aw": "NS_AW", "blackjax-swig": "SwiG"}
+import numpy as np
+
+FIXED = {"t_c", "d_L"}  # injection parameters that keep the template value
 # Priors without min/max in the config: their full range
-IMPLICIT_RANGES = {"sine": (0.0, math.pi), "cosine": (-math.pi / 2, math.pi / 2)}
-DECIMALS = 6      # rounding of the injection values in the config
-NAME_DECIMALS = 4  # rounding of M_c in the file name
-FIXED = {"d_L"}    # injection parameters that keep the template value
+IMPLICIT_RANGES = {"sine": (0.0, np.pi), "cosine": (-np.pi / 2, np.pi / 2)}
+DECIMALS = 6  # rounding of the injection values in the config
 
 
 def parse_args():
@@ -38,13 +51,9 @@ def parse_args():
     )
     p.add_argument("--input", required=True, help="path to template config file")
     p.add_argument("--n", required=True, type=int, help="number of config files to generate")
-    p.add_argument("--sampler", required=True, help="sampler type, e.g. blackjax-swig")
-    p.add_argument("--sampler_param", action="append", nargs=2, metavar=("KEY", "VALUE"), default=[],
-                   help="sampler setting, repeat for several. If --sampler equals the template sampler, "
-                        "settings not given keep the template value; otherwise only the given ones are written.")
     p.add_argument("--outdir_config", required=True, help="directory for the generated configs")
-    p.add_argument("--outdir_data", help="parent of [output] dir (default: same parent as in the template)")
-    p.add_argument("--margin", type=float, default=0.1, help="fraction cut off each side of a prior range")
+    p.add_argument("--outdir_data", help="parent of the [output] dir (default: same parent as in the template)")
+    p.add_argument("--margin", type=float, default=0.1, help="fraction of the prior width cut off each side")
     p.add_argument("--seed", type=int, help="random seed, to reproduce the same set of injections")
     args = p.parse_args()
     if args.n < 1:
@@ -54,8 +63,11 @@ def parse_args():
     return args
 
 
-# --- injection values ---------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Drawing the injection values
+# ---------------------------------------------------------------------------
 def trimmed_range(name, prior, margin):
+    """Prior range with `margin` (fraction of the width) removed from both sides."""
     if "min" in prior and "max" in prior:
         lo, hi = prior["min"], prior["max"]
     elif prior["type"] in IMPLICIT_RANGES:
@@ -66,92 +78,67 @@ def trimmed_range(name, prior, margin):
     return lo + margin * width, hi - margin * width
 
 
+def sample_prior(name, prior, margin, rng):
+    """One draw from the prior distribution, restricted to the trimmed range (inverse-CDF sampling)."""
+    lo, hi = trimmed_range(name, prior, margin)
+    u = rng.random()
+    kind = prior["type"]
+    if kind == "uniform":
+        value = lo + u * (hi - lo)
+    elif kind == "sine":  # pdf ~ sin(x), cdf = (1 - cos x) / 2
+        a, b = (1 - np.cos(lo)) / 2, (1 - np.cos(hi)) / 2
+        value = np.arccos(1 - 2 * (a + u * (b - a)))
+    elif kind == "cosine":  # pdf ~ cos(x), cdf = (sin x + 1) / 2
+        a, b = (np.sin(lo) + 1) / 2, (np.sin(hi) + 1) / 2
+        value = np.arcsin(2 * (a + u * (b - a)) - 1)
+    elif kind == "power_law":  # pdf ~ x^alpha
+        k = prior["alpha"] + 1
+        if k == 0:
+            value = lo * (hi / lo) ** u
+        else:
+            value = (lo**k + u * (hi**k - lo**k)) ** (1 / k)
+    else:
+        raise ValueError(f"Prior type {kind!r} of {name!r} is not supported.")
+    return float(value)
+
+
 def draw_injection(cfg, rng, margin):
-    """One value for every key of [data.injection_parameters] that is not in FIXED."""
+    """One random value for every key of [data.injection_parameters] that is not in FIXED."""
     priors = cfg["prior"]
     values = {}
     for name in cfg["data"]["injection_parameters"]:
         if name in FIXED:
             continue
         if name in priors:
-            values[name] = round(rng.uniform(*trimmed_range(name, priors[name], margin)), DECIMALS)
-        elif name == "eta" and "q" in priors:  # prior is on q, injection uses eta
-            q = rng.uniform(*trimmed_range("q", priors["q"], margin))
+            values[name] = round(sample_prior(name, priors[name], margin, rng), DECIMALS)
+        elif name == "eta" and "q" in priors:  # the prior is on q, the injection uses eta
+            q = sample_prior("q", priors["q"], margin, rng)
             values[name] = round(q / (1 + q) ** 2, DECIMALS)
         else:
             raise KeyError(f"Injection parameter {name!r} has no prior in the template.")
     return values
 
 
-# --- sampler ------------------------------------------------------------------
-def parse_value(raw, old):
-    """Command-line string -> number, bool, list or string."""
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError:
-        return raw
-    if type(old) is int and isinstance(value, float) and value.is_integer():
-        return int(value)
-    return value
-
-
-def build_sampler(cfg, sampler, params):
-    template = cfg["sampler"]
-    same = template.get("type") == sampler
-    table = dict(template) if same else {"type": sampler}
-    for key, raw in params:
-        if same and key not in template:
-            print(f"Note: '{key}' is not in the template [sampler] table, adding it.")
-        table[key] = parse_value(raw, table.get(key))
-    return table
-
-
-# --- editing the TOML text (keeps comments and layout) ------------------------
-def section_bounds(lines, section):
-    header = re.compile(rf"^\s*\[\s*{re.escape(section)}\s*\]\s*(#.*)?$")
-    for start, line in enumerate(lines):
-        if header.match(line):
-            end = next((j for j in range(start + 1, len(lines))
-                        if re.match(r"^\s*\[[^\]\[,]+\]\s*(#.*)?$", lines[j])), len(lines))
-            return start, end
-    raise KeyError(f"Could not find section [{section}] in the template.")
-
-
+# ---------------------------------------------------------------------------
+# Editing the TOML text (keeps the comments and layout of the template)
+# ---------------------------------------------------------------------------
 def set_values(lines, section, values):
-    start, end = section_bounds(lines, section)
+    """Replace `key = ...` for every key in `values`, inside [section]. Edits `lines` in place."""
+    header = re.compile(r"^\s*\[\s*" + r"\s*\.\s*".join(map(re.escape, section.split("."))) + r"\s*\]\s*(#.*)?$")
+    any_header = re.compile(r"^\s*\[")
+    start = next((i for i, line in enumerate(lines) if header.match(line)), None)
+    if start is None:
+        raise KeyError(f"Could not find section [{section}] in the template.")
+    end = next((j for j in range(start + 1, len(lines)) if any_header.match(lines[j])), len(lines))
+
     for key, value in values.items():
         for i in range(start + 1, end):
-            m = re.match(rf"^(\s*{re.escape(key)}\s*=\s*)", lines[i])
-            if m:
-                comment = re.search(r"\s+#[^\"\]]*$", lines[i])
-                lines[i] = m[1] + json.dumps(value) + (comment[0] if comment else "")
+            if re.match(rf"^\s*{re.escape(key)}\s*=", lines[i]):
+                comment = re.search(r"\s#.*$", lines[i])
+                lines[i] = f"{key} = {json.dumps(value)}" + (comment.group(0) if comment else "")
                 break
         else:
             raise KeyError(f"Could not find '{key}' in [{section}].")
-
-
-def replace_section(lines, section, values):
-    start, end = section_bounds(lines, section)
-    body = [f"{k} = {json.dumps(v)}" for k, v in values.items()]
-    lines[start + 1:end] = body + [""]
-
-
-# --- naming -------------------------------------------------------------------
-def fmt(x):
-    if isinstance(x, float) and x.is_integer():
-        x = int(x)
-    if isinstance(x, str):
-        return re.sub(r"[^A-Za-z0-9]+", "_", x).strip("_")
-    return str(x).replace(".", "_").replace("-", "m")
-
-
-def make_stem(m_c, sampler_table):
-    sampler = sampler_table["type"]
-    parts = [f"Mc_{m_c:.{NAME_DECIMALS}f}".replace(".", "_"),
-             SAMPLER_ABBREVIATIONS.get(sampler, fmt(sampler))]
-    parts += [f"{k}_{fmt(v)}" for k, v in sampler_table.items()
-              if k != "type" and not isinstance(v, (dict, list))]
-    return "_".join(parts)
 
 
 def main():
@@ -160,28 +147,20 @@ def main():
     text = template.read_text()
     cfg = tomllib.loads(text)
 
-    outdir_config = Path(args.outdir_config).expanduser()
+    outdir_config = Path(args.outdir_config).expanduser().resolve()
     outdir_config.mkdir(parents=True, exist_ok=True)
     outdir_data = (Path(args.outdir_data).expanduser().resolve() if args.outdir_data
                    else Path(cfg["output"]["dir"]).parent)
 
-    seed = args.seed if args.seed is not None else random.randrange(2**32)
-    rng = random.Random(seed)
-    sampler_table = build_sampler(cfg, args.sampler, args.sampler_param)
+    seed = args.seed if args.seed is not None else int(np.random.default_rng().integers(2**32))
+    rng = np.random.default_rng(seed)
 
-    for _ in range(args.n):
+    for i in range(1, args.n + 1):
         injection = draw_injection(cfg, rng, args.margin)
-
-        # never overwrite: add a counter if two files would get the same name
-        base = stem = make_stem(injection["M_c"], sampler_table)
-        counter = 2
-        while (outdir_config / f"{stem}.toml").exists():
-            stem = f"{base}_{counter}"
-            counter += 1
+        stem = f"inj_{i:03d}_Mc_{injection['M_c']:.4f}".replace(".", "_")
 
         lines = text.splitlines()
         set_values(lines, "data.injection_parameters", injection)
-        replace_section(lines, "sampler", sampler_table)
         set_values(lines, "output", {"dir": str(outdir_data / stem)})
         new_text = "\n".join(lines) + "\n"
         tomllib.loads(new_text)  # fail here, not on the cluster, if the file is invalid
