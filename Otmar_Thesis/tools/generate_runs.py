@@ -12,6 +12,8 @@ Naming (config, job, output directory and slurm log all share one stem):
   outdir : <stem>/
   slurm  : slurm-<stem>.out
 
+Runs whose config file already exists are skipped: nothing is written or submitted for them.
+
 Parameter sweeps (all combinations are generated, parameters not given keep the template value):
   --sampler_param KEY VALUE [VALUE ...]     a key of the [sampler] table
   --likelihood_param KEY VALUE [VALUE ...]  a key of the fast likelihood table, e.g. [likelihood.heterodyne]
@@ -478,6 +480,7 @@ def main():
     sampler_grid = get_sampler_grid(cfg, args.sampler_param)  # e.g. [{"n_live": 1000}, {"n_live": 2000}]
     likelihood_grid = get_likelihood_grid(cfg, args.likelihood_param)  # e.g. [{"epsilon": 0.01}, {"epsilon": 0.005}]
 
+    skipped = 0
     print("Starting loop over detectors, snrs, sampler parameters and fast likelihood parameters")
     for detector in args.detectors:  # e.g. ["ET", "ET_2L"]
         for snr in args.snr:         # e.g. [30.0, 40.0, 50.0]
@@ -486,21 +489,30 @@ def main():
                 detector, waveform, parameters, target_snr=snr, **kwargs
             )
             for sampler_params, likelihood_params in itertools.product(sampler_grid, likelihood_grid):
-                print(f"Generating files for detector: {detector}, with snr: {snr}, "
-                      f"sampler parameters: {sampler_params or 'template'}, "
-                      f"likelihood parameters: {likelihood_params or 'template'}")
                 run_cfg = with_likelihood_params(with_sampler_params(cfg, sampler_params), likelihood_params)
                 stem = make_stem(run_cfg, detector, snr)
 
                 # one subdirectory per run, named after the stem, holding config and job file
                 run_dir = outdir_config / stem
-                run_dir.mkdir(parents=True, exist_ok=True)
                 config_path = run_dir / f"{stem}.toml"
                 job_path = run_dir / f"{stem}.sh"
 
+                # an existing config means this run was already generated: leave it alone
+                if config_path.exists():
+                    print(f"Skipping, config already exists: {config_path.name}")
+                    skipped += 1
+                    continue
+
+                print(f"Generating files for detector: {detector}, with snr: {snr}, "
+                      f"sampler parameters: {sampler_params or 'template'}, "
+                      f"likelihood parameters: {likelihood_params or 'template'}")
+                run_dir.mkdir(parents=True, exist_ok=True)
                 write_config_file(path_config, detector, d_L, outdir_data / stem, config_path,
                                   sampler_params, likelihood_params)
                 write_job_file(config_path, job_path, args.submit, outdir_data / stem)
+
+    if skipped:
+        print(f"\nSkipped {skipped} run(s) with an existing config file.")
 
     if FAILED:
         print("\nThese jobs were NOT submitted:")
