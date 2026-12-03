@@ -167,7 +167,6 @@ def make_stem(cfg, m_c):
     ]
     return "_".join(p for p in parts if p)
 
-
 def main():
     args = parse_args()
     template = Path(args.input).expanduser()
