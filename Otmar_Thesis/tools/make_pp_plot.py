@@ -1,3 +1,5 @@
+"This code was copied from https://github.com/ThibeauWouters/TurboPE-BNS/"
+
 import psutil
 p = psutil.Process()
 p.cpu_affinity([0])
