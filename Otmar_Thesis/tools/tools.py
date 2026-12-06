@@ -20,8 +20,9 @@ def new_dl(old_dl,old_snr,new_snr):
 
 """Helper tools for injection studies with ET and ET 2L."""
 
+print("Duration needed:",duration(20, 2048, 1.050))
 
-
+#%%
 
 _DETECTOR_GETTERS = {
     "ET": get_ET,
