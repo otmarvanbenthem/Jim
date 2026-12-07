@@ -1,8 +1,7 @@
-"This code is based on code found in https://github.com/ThibeauWouters/TurboPE-BNS/"
-
 """
-P-P plot for the ET_2L injection runs (blackjax-swig, IMRPhenomD_NRTidalv2).
+P-P plot for the ET_2L injection runs.
 
+This code is based on code found in https://github.com/ThibeauWouters/TurboPE-BNS/
 
 Expected layout of DATA_DIR:
     DATA_DIR/
