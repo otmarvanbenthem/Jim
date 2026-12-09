@@ -47,6 +47,12 @@ def parse_args():
     p.add_argument("--outdir_data", help="parent of the [output] dir (default: same parent as in the template)")
     p.add_argument("--margin", type=float, default=0.1, help="fraction of the prior width cut off each side")
     p.add_argument("--seed", type=int, help="random seed, to reproduce the same set of injections")
+    #
+    p.add_argument(
+        "--spin_restriction",
+        action="store_true",
+        help="restrict s1_z and s2_z injection ranges to [-0.05, 0.05]",
+    )
     args = p.parse_args()
     if args.n < 1:
         p.error("--n must be at least 1")
@@ -58,8 +64,10 @@ def parse_args():
 # ---------------------------------------------------------------------------
 # Drawing the injection values
 # ---------------------------------------------------------------------------
-def trimmed_range(name, prior, margin):
+def trimmed_range(name, prior, margin, spin_restriction=False):
     """Prior range with `margin` (fraction of the width) removed from both sides."""
+    if spin_restriction and name in {"s1_z", "s2_z"}:
+        return -0.05, 0.05
     if "min" in prior and "max" in prior:
         lo, hi = prior["min"], prior["max"]
     elif prior["type"] in IMPLICIT_RANGES:
@@ -70,9 +78,9 @@ def trimmed_range(name, prior, margin):
     return lo + margin * width, hi - margin * width
 
 
-def sample_prior(name, prior, margin, rng):
+def sample_prior(name, prior, margin, rng, spin_restriction=False):
     """One draw from the prior distribution, restricted to the trimmed range (inverse-CDF sampling)."""
-    lo, hi = trimmed_range(name, prior, margin)
+    lo, hi = trimmed_range(name, prior, margin, spin_restriction)
     u = rng.random()
     kind = prior["type"]
     if kind == "uniform":
@@ -94,7 +102,7 @@ def sample_prior(name, prior, margin, rng):
     return float(value)
 
 
-def draw_injection(cfg, rng, margin):
+def draw_injection(cfg, rng, margin, spin_restriction=False):
     """One random value for every key of [data.injection_parameters] that is not in FIXED."""
     priors = cfg["prior"]
     values = {}
@@ -102,9 +110,12 @@ def draw_injection(cfg, rng, margin):
         if name in FIXED:
             continue
         if name in priors:
-            values[name] = round(sample_prior(name, priors[name], margin, rng), DECIMALS)
+            values[name] = round(
+                sample_prior(name, priors[name], margin, rng, spin_restriction),
+                DECIMALS,
+            )
         elif name == "eta" and "q" in priors:  # the prior is on q, the injection uses eta
-            q = sample_prior("q", priors["q"], margin, rng)
+            q = sample_prior("q", priors["q"], margin, rng, spin_restriction)
             values[name] = round(q / (1 + q) ** 2, DECIMALS)
         else:
             raise KeyError(f"Injection parameter {name!r} has no prior in the template.")
@@ -182,7 +193,7 @@ def main():
     rng = np.random.default_rng(seed)
 
     for _ in range(args.n):
-        injection = draw_injection(cfg, rng, args.margin)
+        injection = draw_injection(cfg, rng, args.margin, args.spin_restriction)
         # never overwrite: add a counter if two files would get the same name
         base = stem = make_stem(cfg, injection["M_c"])
         counter = 2
