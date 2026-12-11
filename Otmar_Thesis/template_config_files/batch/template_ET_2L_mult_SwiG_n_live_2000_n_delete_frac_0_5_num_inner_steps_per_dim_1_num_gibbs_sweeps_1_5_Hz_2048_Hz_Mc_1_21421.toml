@@ -15,9 +15,9 @@ earth_rotation = true
 
 [data.injection_parameters]
 M_c = 1.21421
-eta = 0.209348
-s1_z = -0.743185
-s2_z = -0.10024
+eta = 0.24035
+s1_z = -0.046918
+s2_z = -0.006328
 iota = 0.996919
 d_L     = 1076.7
 t_c     = 0.0
@@ -25,8 +25,8 @@ phase_c = 2.681807
 psi = 2.458995
 ra = 1.804227
 dec = -0.997575
-lambda_1 = 325.107114
-lambda_2 = 334.875006
+lambda_1 = 1625.535568
+lambda_2 = 1674.375031
 
 [waveform]
 approximant = "IMRPhenomD_NRTidalv2"
@@ -34,18 +34,18 @@ f_ref = 20.0
 
 [prior]
 M_c     = { type = "uniform",   min = 1.050,  max = 1.350  }
-q       = { type = "uniform",   min = 0.125, max = 1.0   }
-s1_z    = { type = "uniform",   min = -0.99, max = 0.99  }
-s2_z    = { type = "uniform",   min = -0.99, max = 0.99  }
+q       = { type = "uniform",   min = 0.5, max = 1.0   }
+s1_z    = { type = "uniform",   min = -0.05, max = 0.05 }
+s2_z    = { type = "uniform",   min = -0.05, max = 0.05  }
 iota    = { type = "sine" }
 d_L     = { type = "power_law", min = 1.0,   max = 1500.0, alpha = 2.0 }
-t_c     = { type = "uniform",   min = -1.0,  max = 1.0   }
+t_c     = { type = "uniform",   min = -0.1,  max = 0.1 }
 phase_c = { type = "uniform",   min = 0.0,   max = 6.283185307179586 }
 psi     = { type = "uniform",   min = 0.0,   max = 3.141592653589793 }
 ra      = { type = "uniform",   min = 0.0,   max = 6.283185307179586 }
 dec     = { type = "cosine" }
-lambda_1 = { type = "uniform",   min = 0.0,   max = 1000.0}
-lambda_2 = { type = "uniform",   min = 0.0,   max = 1000.0}
+lambda_1 = { type = "uniform",   min = 0.0,   max = 5000.0}
+lambda_2 = { type = "uniform",   min = 0.0,   max = 5000.0}
 
 [likelihood]
 f_min = 5.0
