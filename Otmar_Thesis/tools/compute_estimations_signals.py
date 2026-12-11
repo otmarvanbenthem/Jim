@@ -24,7 +24,7 @@ MIB = 1024**2
 template_config = (
     Path(__file__).resolve().parent.parent
     / "template_config_files"
-    / "ET_2L_rel_NS_AW_n_live_2000_5_Hz_snr_30_e_0_005_check.toml"
+    / "template_ET_2L_mult_SwiG.toml"
 )
 with template_config.open("rb") as file:
     config = PipelineConfig.model_validate(tomllib.load(file))
