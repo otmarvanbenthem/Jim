@@ -37,3 +37,16 @@ INFO | jimgw.cli._likelihood | Built multiband likelihood: f_min=5.0, f_max=2048
 INFO | jimgw.core.jim | Using sample transforms.
 INFO | jimgw.cli._jim | Built Jim (sampler=blackjax-ns-aw, seed=44)
 INFO | jax._src.compilation_cache | Resetting cache at <empty>.
+INFO | jax._src.compilation_cache | Resetting cache at /gpfs/home3/ovbenthem/DATA/new_prior_broad_full/NS_AW/optimization/ET_2L_mult_NS_AW_type_blackjax_ns_aw_n_live_1000_n_delete_frac_0_5_n_target_120_5_Hz_2048_Hz_Mc_1_186_snr_30/jax_cache.
+INFO | jimgw.cli | Sampling complete.
+INFO | jimgw.cli._output | Removed existing output directory: /gpfs/home3/ovbenthem/DATA/new_prior_broad_full/NS_AW/optimization/ET_2L_mult_NS_AW_type_blackjax_ns_aw_n_live_1000_n_delete_frac_0_5_n_target_120_5_Hz_2048_Hz_Mc_1_186_snr_30
+WARNING | jimgw.core.jim | Requested 10000 samples but only 2838 available. Returning all available samples.
+INFO | jimgw.cli._output | Saved 2838 samples to /gpfs/home3/ovbenthem/DATA/new_prior_broad_full/NS_AW/optimization/ET_2L_mult_NS_AW_type_blackjax_ns_aw_n_live_1000_n_delete_frac_0_5_n_target_120_5_Hz_2048_Hz_Mc_1_186_snr_30/samples.npz
+INFO | jimgw.cli._output | Saved diagnostics to /gpfs/home3/ovbenthem/DATA/new_prior_broad_full/NS_AW/optimization/ET_2L_mult_NS_AW_type_blackjax_ns_aw_n_live_1000_n_delete_frac_0_5_n_target_120_5_Hz_2048_Hz_Mc_1_186_snr_30/diagnostics.json
+INFO | jimgw.cli._output | Saved array diagnostics to /gpfs/home3/ovbenthem/DATA/new_prior_broad_full/NS_AW/optimization/ET_2L_mult_NS_AW_type_blackjax_ns_aw_n_live_1000_n_delete_frac_0_5_n_target_120_5_Hz_2048_Hz_Mc_1_186_snr_30/diagnostics.npz
+INFO | jimgw.cli._output | Saved resolved config to /gpfs/home3/ovbenthem/DATA/new_prior_broad_full/NS_AW/optimization/ET_2L_mult_NS_AW_type_blackjax_ns_aw_n_live_1000_n_delete_frac_0_5_n_target_120_5_Hz_2048_Hz_Mc_1_186_snr_30/config.final.toml
+WARNING | root | Too few points to create valid contours
+WARNING | root | Too few points to create valid contours
+WARNING | root | Too few points to create valid contours
+INFO | jimgw.cli._output | Saved corner plot to /gpfs/home3/ovbenthem/DATA/new_prior_broad_full/NS_AW/optimization/ET_2L_mult_NS_AW_type_blackjax_ns_aw_n_live_1000_n_delete_frac_0_5_n_target_120_5_Hz_2048_Hz_Mc_1_186_snr_30/corner.png
+Python step took 8135 s
