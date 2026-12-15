@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
-"""Compare a grid of PE runs (num_inner_steps_per_dim x num_gibbs_sweeps).
+"""Plot a comparison of PE runs across inner steps and Gibbs sweeps.
 
-  python3 compare_runs.py ~/Documents/DATA --inspect   # show what is in one run folder
-  python3 compare_runs.py ~/Documents/DATA             # make table and plots
+  python3 compare_runs.py ~/Documents/DATA             # make comparison plot
 
 Reads samples.npz, diagnostics.npz and runtime_seconds.txt from each run folder.
-Needs numpy and matplotlib; anesthetic only if the samples are raw dead points.
+Needs numpy and matplotlib; anesthetic only for raw nested-sampling dead points.
 """
 import argparse
-import csv
 import re
 from pathlib import Path
 
 import numpy as np
-from scipy.stats import combine_pvalues, kstest, percentileofscore, uniform
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -306,28 +303,6 @@ def truth_for(sample_name, inj):
     return None
 
 
-def fisher_p_value(samples, truth, pick_best=False):
-    """Fisher-combined KS p-value of the injected values' credible levels.
-
-    Same recipe as make_pp_plot.py: per parameter the credible level of the
-    injected value (percentile of the truth in the samples), a KS test against
-    uniform, then Fisher's method over parameters. Here each run holds ONE
-    injection, so every KS test sees a single credible level.
-    """
-    pvals = []
-    for name, values in samples.items():
-        value = truth_for(name, truth)
-        if value is None:
-            continue
-        n = len(values)  # keep p away from exactly 0 or 1 (truth outside all samples)
-        p = float(np.clip(percentileofscore(values, value) / 100.0, 1 / (n + 1), n / (n + 1)))
-        levels = [[p]] if not pick_best else [[p], [1 - 2 * min(p, 1 - p)]]
-        pvals.append(max(kstest(l, uniform.cdf).pvalue for l in levels))
-    if not pvals:
-        return None
-    return float(combine_pvalues(np.clip(pvals, 1e-300, 1), "fisher").pvalue)
-
-
 def shift_sigma(a, b):
     """Difference of posterior means in units of the reference posterior's std."""
     return abs(a.mean() - b.mean()) / b.std()
@@ -339,56 +314,22 @@ def noise_floor(ref, n, trials=200):
     return np.percentile([shift_sigma(rng.choice(ref, n), ref) for _ in range(trials)], 95)
 
 
-def inspect(root):
-    found = run_folders(root)
-    if not found:
-        raise SystemExit(f"No run folders with samples.npz found below {root}")
-    folder = found[0]
-    print(folder.name)
-    for name in ("samples.npz", "diagnostics.npz"):
-        print(f"\n{name}")
-        if not (folder / name).exists():
-            print("  missing")
-            continue
-        for key, value in read_npz(folder / name).items():
-            value = np.asarray(value)
-            text = f"  {key}: shape={value.shape} dtype={value.dtype}"
-            if value.size <= 5:
-                text += f" value={value.tolist()}"
-            print(text)
-    if (folder / "diagnostics.json").exists():
-        import json
-        print("\ndiagnostics.json")
-        for key, value in json.load(open(folder / "diagnostics.json")).items():
-            text = str(value)
-            print(f"  {key}: {text if len(text) < 80 else text[:77] + '...'}")
-    runtime = folder / "runtime_seconds.txt"
-    print("\nruntime_seconds.txt:", runtime.read_text().strip() if runtime.exists() else "missing")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("data_dir", type=Path)
-    parser.add_argument("--inspect", action="store_true")
     parser.add_argument("--reference", nargs=2, type=int, metavar=("STEPS", "SWEEPS"),
                         help="reference run (default: largest steps and sweeps)")
     parser.add_argument("--out", type=Path, default=Path("comparison"))
     parser.add_argument("--reference-dir", type=Path, metavar="DIR",
                         help="use a run outside the grid as reference: a folder with the same "
                              "files (samples.npz, config.final.toml, ...), or a folder holding one such run")
-    parser.add_argument("--pick-best-sided", action="store_true",
-                        help="per parameter use whichever of the one- or two-sided credible "
-                             "levels gives the higher KS p-value, as make_pp_plot.py does")
     parser.add_argument("--ref-ifo", type=int, default=0,
                         help="detector index used for t_det conversion and truth (default 0)")
     parser.add_argument("--detectors", choices=["ET_2L", "ET"], default=None,
                         help="detector geometry for t_det truth (default: infer from config)")
     args = parser.parse_args()
     root = args.data_dir.expanduser()
-
-    if args.inspect:
-        return inspect(root)
 
     runs, folders = {}, {}
     for folder in run_folders(root):
@@ -405,7 +346,7 @@ def main():
         except Exception as error:
             print(f"steps={key[0]} sweeps={key[1]}: could not read {path.name}: {error}")
     if not runs:
-        raise SystemExit("No runs loaded. Try --inspect.")
+        raise SystemExit("No runs loaded. Check the data directory and run folder names.")
 
     if args.reference_dir:
         base = args.reference_dir.expanduser()
@@ -474,17 +415,10 @@ def main():
         if worst:
             floors[key] = noise_floor(ref[worst], samples[worst].size)
             row["noise_floor_sigma"] = floors[key]
-        truth_k = read_injection(folders[key], list(samples), samples,
-                                 args.ref_ifo, args.detectors)
-        row["fisher_p"] = fisher_p_value(samples, truth_k, args.pick_best_sided)
         for p in ref:
             row[f"shift_{p}"] = div.get(p)
         rows.append(row)
 
-    with open(args.out / "summary.csv", "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=rows[0])
-        writer.writeheader()
-        writer.writerows(rows)
 
     # One large figure: heatmaps on top, marginals below
     steps = sorted({k[0] for k in runs})
@@ -529,9 +463,21 @@ def main():
             ax.text(0.5, 0.5, f"{title}\nnot available", ha="center", va="center")
             ax.axis("off")
             continue
-        if column == "speedup_vs_reference":
-            finite = grid[np.isfinite(grid)]
-            vmin, vmax = float(finite.min()), float(finite.max())
+        finite = grid[np.isfinite(grid)]
+        vmin, vmax = float(finite.min()), float(finite.max())
+        if column == "max_shift_sigma":
+            # Smaller posterior shifts are better: green at the low end.
+            image = ax.imshow(grid, origin="lower", cmap="RdYlGn_r",
+                              vmin=vmin, vmax=vmax)
+        elif column == "log_evidence":
+            # Keep the usual direction: lower evidence is red, higher is green.
+            image = ax.imshow(grid, origin="lower", cmap="RdYlGn",
+                              vmin=vmin, vmax=vmax)
+        elif column == "sampling_time_s":
+            # Shorter runtimes are better: green at the low end.
+            image = ax.imshow(grid, origin="lower", cmap="RdYlGn_r",
+                              vmin=vmin, vmax=vmax)
+        elif column == "speedup_vs_reference":
             if vmin < 1 and vmax > 1:
                 # All values below 1× are red; values above 1× shade from
                 # pale yellow (at 1×) to green as the speedup increases.
@@ -543,14 +489,13 @@ def main():
                      (threshold + epsilon, "#fff2cc"), (1.0, "#238b45")],
                 )
             elif vmin < 1:
-                # If every available run is slower than the reference, show
-                # the whole available grid in red.
                 cmap = LinearSegmentedColormap.from_list(
                     "speedup_all_below_one", ["red", "red"]
                 )
             else:
                 cmap = "viridis"
-            image = ax.imshow(grid, origin="lower", cmap=cmap, vmin=vmin, vmax=vmax)
+            image = ax.imshow(grid, origin="lower", cmap=cmap,
+                              vmin=vmin, vmax=vmax)
         else:
             image = ax.imshow(grid, origin="lower")
         for (i, j), v in np.ndenumerate(grid):
