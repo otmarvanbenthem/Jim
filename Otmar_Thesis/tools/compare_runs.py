@@ -486,7 +486,22 @@ def main():
             ("log_evidence", "log evidence"),
             ("sampling_time_s", "Sampling time [s]"),
             ("fisher_p", "Fisher p-value (log colour scale)")]
-    shown = [k for k in sorted(runs) if k[0] == k[1] or k == ref_key]
+    # Select the 10 runs with the lowest maximum posterior shift
+    top10 = sorted(
+        (row for row in rows if row["max_shift_sigma"] is not None),
+        key=lambda row: row["max_shift_sigma"]
+    )[:5]
+
+    shown = [
+        (row["steps_per_dim"], row["gibbs_sweeps"])
+        for row in top10
+    ]
+
+    print("\nTop 10 runs with lowest maximum posterior shift:")
+    for i, row in enumerate(top10, 1):
+        print(f"{i:2d}. Steps={row['steps_per_dim']:4d}, "
+            f"Sweeps={row['gibbs_sweeps']:4d}, "
+            f"Max shift={row['max_shift_sigma']:.4f} sigma")
     truth = (read_injection(ref_folder, list(ref), ref, args.ref_ifo, args.detectors)
              or read_injection(folders[min(runs)], list(ref), ref, args.ref_ifo, args.detectors))
     ncols = 4
