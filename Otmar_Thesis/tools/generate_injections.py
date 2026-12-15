@@ -28,6 +28,8 @@ import subprocess
 import time
 import tomllib
 from pathlib import Path
+
+import numpy as np
  
 from tools import get_d_L_for_target_snr
  
@@ -41,6 +43,11 @@ KEY_D_L = ("data", "injection_parameters", "d_L")
 KEY_M_C = ("data", "injection_parameters", "M_c")
 KEY_DETECTOR = ("data", "detectors")
 KEY_OUTDIR = ("output", "dir")
+
+# Injection parameters that are kept at their template values when drawing injections.
+FIXED_INJECTION_PARAMETERS = {"t_c", "d_L"}
+IMPLICIT_PRIOR_RANGES = {"sine": (0.0, np.pi), "cosine": (-np.pi / 2, np.pi / 2)}
+INJECTION_DECIMALS = 6
  
 # Name tag of the fast likelihood and the sampler: (config path, abbreviation map).
 # The fast likelihood is the first sub-table of [likelihood], e.g. [likelihood.multiband].
@@ -96,8 +103,17 @@ def parse_args():
                    help="path to directory for output config and job files")
     p.add_argument("--detectors", required=True, nargs="+", help="list of detectors to use, given as for example: ET ET_2L")
     p.add_argument("--snr", nargs="+", type=float, default=[30.0], help="list of SNRs, given as for example: 30.0 40.0 50.0")
+    p.add_argument("--n", type=int, required=True, help="number of random injections to draw from the template priors")
+    p.add_argument("--margin", type=float, default=0.1, help="fraction of each prior width to cut off at both ends")
+    p.add_argument("--seed", type=int, help="random seed, to reproduce the same injections",default = 42)
+    p.add_argument("--spin_restriction", action="store_true", help="restrict s1_z and s2_z injection ranges to [-0.05, 0.05]")
     p.add_argument("--submit", action="store_true", help="submit the jobs after running")
-    return p, p.parse_args()
+    args = p.parse_args()
+    if args.n < 1:
+        p.error("--n must be at least 1")
+    if not 0 <= args.margin < 0.5:
+        p.error("--margin must be in [0, 0.5)")
+    return p, args
  
  
 # ---------------------------------------------------------------------------
@@ -292,7 +308,7 @@ def _sampler_params(cfg):
     )
  
  
-def make_stem(cfg, detector, snr):
+def make_stem(cfg, detector, snr, injection_number=None):
     """Shared base name of config, job, output directory and slurm log."""
     f_min, f_max = cfg["likelihood"]["f_min"], cfg["likelihood"]["f_max"]
     fast_name, fast_params = _fast_likelihood(cfg)
@@ -306,10 +322,72 @@ def make_stem(cfg, detector, snr):
         f"{fmt_num(f_max)}_Hz",
         f"Mc_{fmt_num(_get(cfg, KEY_M_C))}",
         f"snr_{fmt_num(snr)}",
+        f"inj_{injection_number:04d}" if injection_number is not None else "",
     ]
     return "_".join(p for p in parts if p)
  
  
+# ---------------------------------------------------------------------------
+# Drawing injection parameters from the template priors
+# ---------------------------------------------------------------------------
+def trimmed_prior_range(name, prior, margin, spin_restriction=False):
+    """Prior range with `margin` removed from both ends."""
+    if spin_restriction and name in {"s1_z", "s2_z"}:
+        return -0.05, 0.05
+    if "min" in prior and "max" in prior:
+        lo, hi = prior["min"], prior["max"]
+    elif prior["type"] in IMPLICIT_PRIOR_RANGES:
+        lo, hi = IMPLICIT_PRIOR_RANGES[prior["type"]]
+    else:
+        raise ValueError(f"No range known for prior {name!r} of type {prior['type']!r}.")
+    width = hi - lo
+    return lo + margin * width, hi - margin * width
+
+
+def sample_prior_value(name, prior, margin, rng, spin_restriction=False):
+    """Draw one value from a supported prior, restricted to the trimmed range."""
+    lo, hi = trimmed_prior_range(name, prior, margin, spin_restriction)
+    u = rng.random()
+    kind = prior["type"]
+    if kind == "uniform":
+        value = lo + u * (hi - lo)
+    elif kind == "sine":
+        a, b = (1 - np.cos(lo)) / 2, (1 - np.cos(hi)) / 2
+        value = np.arccos(1 - 2 * (a + u * (b - a)))
+    elif kind == "cosine":
+        a, b = (np.sin(lo) + 1) / 2, (np.sin(hi) + 1) / 2
+        value = np.arcsin(2 * (a + u * (b - a)) - 1)
+    elif kind == "power_law":
+        k = prior["alpha"] + 1
+        if k == 0:
+            value = lo * (hi / lo) ** u
+        else:
+            value = (lo**k + u * (hi**k - lo**k)) ** (1 / k)
+    else:
+        raise ValueError(f"Prior type {kind!r} of {name!r} is not supported.")
+    return float(value)
+
+
+def draw_injection_parameters(cfg, rng, margin, spin_restriction=False):
+    """Draw all injection parameters except t_c and d_L from the template priors."""
+    priors = cfg["prior"]
+    values = {}
+    for name in cfg["data"]["injection_parameters"]:
+        if name in FIXED_INJECTION_PARAMETERS:
+            continue
+        if name in priors:
+            values[name] = round(
+                sample_prior_value(name, priors[name], margin, rng, spin_restriction),
+                INJECTION_DECIMALS,
+            )
+        elif name == "eta" and "q" in priors:
+            q = sample_prior_value("q", priors["q"], margin, rng, spin_restriction)
+            values[name] = round(q / (1 + q) ** 2, INJECTION_DECIMALS)
+        else:
+            raise KeyError(f"Injection parameter {name!r} has no prior in the template.")
+    return values
+
+
 # ---------------------------------------------------------------------------
 # Writing files
 # ---------------------------------------------------------------------------
@@ -381,21 +459,15 @@ def _set_or_add_value(text, key_path, value):
  
  
 def write_config_file(path_reference_config, detector, d_L, output_data_dir, output_path_config,
-                      sampler_params=None, likelihood_params=None):
-    """Copy the reference config, changing only detector, d_L, output directory and the
-    given [sampler] and fast likelihood parameters."""
+                      injection_parameters=None):
+    """Copy the reference config, changing detector, injection values, d_L, and output directory."""
     text = Path(path_reference_config).read_text()
+    for key, value in (injection_parameters or {}).items():
+        text = _set_value(text, ("data", "injection_parameters", key), value)
     text = _set_value(text, KEY_D_L, round(float(d_L), 4))
     text = _set_value(text, KEY_DETECTOR, [detector])
     text = _set_value(text, KEY_OUTDIR, str(output_data_dir))
-    for key, value in (sampler_params or {}).items():
-        text = _set_value(text, ("sampler", key), value)
-    if likelihood_params:
-        fast_section = ("likelihood", _fast_likelihood_name(tomllib.loads(text)))
-        for key in sorted(_excluded_keys(likelihood_params)):
-            text = _remove_key(text, (*fast_section, key))
-        for key, value in likelihood_params.items():
-            text = _set_or_add_value(text, (*fast_section, key), value)
+    tomllib.loads(text)  # catch invalid TOML before writing/submitting
     output_path_config.write_text(text)
  
  
@@ -463,39 +535,62 @@ def main():
     outdir_data = Path(args.outdir_data).expanduser().resolve()
     outdir_config = Path(args.outdir_config).expanduser().resolve()
     outdir_config.mkdir(parents=True, exist_ok=True)
- 
-    waveform, parameters, kwargs, cfg = get_info(path_config)
+
+    waveform, _, kwargs, cfg = get_info(path_config)
+    seed = args.seed if args.seed is not None else int(np.random.default_rng().integers(2**32))
+    rng = np.random.default_rng(seed)
+
     skipped = 0
-    print("Starting loop over detectors and SNRs (likelihood and sampler settings from template)")
-    for detector in args.detectors:  # e.g. ["ET", "ET_2L"]
-        for snr in args.snr:         # e.g. [30.0, 40.0, 50.0]
-            d_L = get_d_L_for_target_snr(
-                detector, waveform, parameters, target_snr=snr, **kwargs
-            )
-            # The template's [prior], [sampler], and [likelihood] settings are retained.
-            stem = make_stem(cfg, detector, snr)
+    print(f"Drawing {args.n} injections from the template priors (seed={seed})")
+    print("Starting loop over injections, detectors, and SNRs")
+    for injection_number in range(1, args.n + 1):
+        injection_parameters = draw_injection_parameters(
+            cfg, rng, args.margin, args.spin_restriction
+        )
+        # Use the sampled source parameters for the distance calculation and filename.
+        injection_cfg = copy.deepcopy(cfg)
+        injection_cfg["data"]["injection_parameters"].update(injection_parameters)
 
-            # one subdirectory per run, named after the stem, holding config and job file
-            run_dir = outdir_config / stem
-            config_path = run_dir / f"{stem}.toml"
-            job_path = run_dir / f"{stem}.sh"
+        for detector in args.detectors:
+            for snr in args.snr:
+                d_L = get_d_L_for_target_snr(
+                    detector,
+                    waveform,
+                    dict(injection_cfg["data"]["injection_parameters"]),
+                    target_snr=snr,
+                    **kwargs,
+                )
+                stem = make_stem(injection_cfg, detector, snr, injection_number)
 
-            # an existing config means this run was already generated: leave it alone
-            if config_path.exists():
-                print(f"Skipping, config already exists: {config_path.name}")
-                skipped += 1
-                continue
+                # One directory per run, containing its config and job file.
+                run_dir = outdir_config / stem
+                config_path = run_dir / f"{stem}.toml"
+                job_path = run_dir / f"{stem}.sh"
 
-            print(f"Generating files for detector: {detector}, with snr: {snr}")
-            run_dir.mkdir(parents=True, exist_ok=True)
-            write_config_file(path_config, detector, d_L, outdir_data / stem, config_path)
-            write_job_file(config_path, job_path, args.submit, outdir_data / stem)
+                if config_path.exists():
+                    print(f"Skipping, config already exists: {config_path.name}")
+                    skipped += 1
+                    continue
+
+                print(
+                    f"Generating injection {injection_number}/{args.n}: "
+                    f"detector={detector}, SNR={snr}"
+                )
+                run_dir.mkdir(parents=True, exist_ok=True)
+                write_config_file(
+                    path_config,
+                    detector,
+                    d_L,
+                    outdir_data / stem,
+                    config_path,
+                    injection_parameters=injection_parameters,
+                )
+                write_job_file(config_path, job_path, args.submit, outdir_data / stem)
 
     if skipped:
-        print(f"\nSkipped {skipped} run(s) with an existing config file.")
-
+        print(f"\\nSkipped {skipped} run(s) with an existing config file.")
     if FAILED:
-        print("\nThese jobs were NOT submitted:")
+        print("\\nThese jobs were NOT submitted:")
         for f in FAILED:
             print(f"  sbatch {f}")
 
