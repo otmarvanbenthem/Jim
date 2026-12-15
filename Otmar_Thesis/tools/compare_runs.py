@@ -47,8 +47,17 @@ def read_npz(path):
 def pick(data, *names):
     lower = {k.lower(): k for k in data}
     for name in names:
-        if name in lower:
-            return np.asarray(data[lower[name]])
+        if name.lower() in lower:
+            return np.asarray(data[lower[name.lower()]])
+    return None
+
+
+def find_key(data, *names):
+    """Return the original key matching one of the names, case-insensitively."""
+    lower = {k.lower(): k for k in data}
+    for name in names:
+        if name.lower() in lower:
+            return lower[name.lower()]
     return None
 
 
@@ -121,18 +130,13 @@ def load(path):
     if diag:
         for target, options in (
                 ("log_evidence", ("log_evidence", "logz", "log_z", "logz_mean")),
-                ("log_evidence_err", ("log_evidence_err", "logz_err", "log_z_err", "log_z_error", "logz_error", "logz_std")),
-                ("num_likelihood_evaluations",
-                 ("num_likelihood_evaluations", "n_likelihood_evaluations",
-                  "n_likelihood", "n_evals", "num_evals"))):
+                ("log_evidence_err", ("log_evidence_err", "logz_err", "log_z_err", "log_z_error", "logz_error", "logz_std"))):
             value = pick(diag, *options)
             if value is None or value.dtype.kind not in "fiu" or value.size == 0:
                 continue
             if target == "log_evidence" and value.size > 1:
                 meta["log_evidence_err"] = float(value.std())
                 meta[target] = float(value.mean())
-            elif target == "num_likelihood_evaluations":
-                meta[target] = float(value.sum())
             else:
                 meta[target] = float(value.ravel()[-1])
 
@@ -161,6 +165,93 @@ ALIASES = {
     "s1_z": ("s1_z", "chi_1", "chi1"), "s2_z": ("s2_z", "chi_2", "chi2"),
     "lambda_1": ("lambda_1", "lambda1"), "lambda_2": ("lambda_2", "lambda2"),
 }
+
+
+def resolve_detectors(cfg, override=None):
+    """Return the detector geometry and detector list, matching plot_corner.py."""
+    from jimgw.core.single_event.detector import get_ET, get_ET_2L
+    getters = {"ET_2L": get_ET_2L, "ET": get_ET}
+
+    name = override
+    if name is None:
+        dets = cfg.get("data", {}).get("detectors", [])
+        if isinstance(dets, str):
+            dets = [dets]
+        dets = [str(d).lower() for d in dets]
+        text = " ".join(dets)
+        if "2l" in text or "et_l" in text or "etl" in text:
+            name = "ET_2L"
+        elif "et" in dets or "triangle" in text or any(f"et{i}" in dets for i in (1, 2, 3)):
+            name = "ET"
+        else:
+            print("WARNING: could not infer the detector geometry from the config; "
+                  "assuming ET_2L. Pass --detectors ET or --detectors ET_2L to set it.")
+            name = "ET_2L"
+        print(f"Detector geometry: {name} (inferred from config)")
+    else:
+        print(f"Detector geometry: {name} (from --detectors)")
+    return name, getters[name]()
+
+
+def detector_context(folder, detectors=None):
+    """Load the detector geometry and sidereal time used for t_c -> t_det."""
+    candidates = sorted(folder.glob("*config*.toml"))
+    if not candidates:
+        raise FileNotFoundError(f"No config*.toml found in {folder}")
+
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+    with open(candidates[0], "rb") as f:
+        cfg = tomllib.load(f)
+
+    import jax
+    jax.config.update("jax_enable_x64", True)  # before importing jax.numpy/jimgw
+    import jax.numpy as jnp
+    from jimgw.core.single_event.time_utils import cached_greenwich_mean_sidereal_time
+
+    _, ifos = resolve_detectors(cfg, detectors)
+    gmst = cached_greenwich_mean_sidereal_time(cfg["data"]["trigger_time"])
+    return cfg, ifos, gmst, jnp, jax
+
+
+def add_detector_time_posterior(samples, folder, ref_ifo=0, detectors=None,
+                                target_name="t_det"):
+    """Add t_det samples by transforming aligned t_c, ra and dec posterior samples."""
+    existing = find_key(samples, "t_det")
+    if existing is not None:
+        if existing != target_name:
+            samples[target_name] = np.asarray(samples[existing], dtype=float)
+        return
+
+    tc_key = find_key(samples, "t_c", "tc", "geocent_time")
+    ra_key = find_key(samples, "ra")
+    dec_key = find_key(samples, "dec")
+    missing = [name for name, key in (("t_c", tc_key), ("ra", ra_key), ("dec", dec_key))
+               if key is None]
+    if missing:
+        raise ValueError("cannot derive t_det; missing posterior column(s): " + ", ".join(missing))
+
+    tc = np.asarray(samples[tc_key], dtype=float)
+    ra = np.asarray(samples[ra_key], dtype=float)
+    dec = np.asarray(samples[dec_key], dtype=float)
+    if tc.ndim != 1 or ra.ndim != 1 or dec.ndim != 1 or not (tc.size == ra.size == dec.size):
+        raise ValueError("t_c, ra and dec posterior columns must be aligned 1D arrays of equal length")
+
+    _, ifos, gmst, jnp, jax = detector_context(folder, detectors)
+    if not 0 <= ref_ifo < len(ifos):
+        raise IndexError(f"--ref-ifo {ref_ifo} is outside the available detector range 0..{len(ifos)-1}")
+
+    # Evaluate the geocenter-to-detector delay for each posterior sky position.
+    delay = jax.vmap(
+        lambda ra_i, dec_i: ifos[ref_ifo].delay_from_geocenter(ra_i, dec_i, gmst)
+    )(jnp.asarray(ra), jnp.asarray(dec))
+    delay = np.asarray(delay, dtype=float).reshape(-1)
+    if delay.size != tc.size:
+        raise ValueError(f"detector-delay calculation returned {delay.size} values for {tc.size} samples")
+
+    samples[target_name] = tc + delay
 
 
 def read_injection(folder, names=(), samples=None, ref_ifo=0, detectors=None):
@@ -192,23 +283,14 @@ def read_injection(folder, names=(), samples=None, ref_ifo=0, detectors=None):
         inj["q"] = (1 - 2 * eta - np.sqrt(1 - 4 * eta)) / (2 * eta)
     if any(n.lower() == "t_det" for n in names) and "t_det" not in inj:
         try:
-            import jax
-            jax.config.update("jax_enable_x64", True)  # before importing jimgw
-            import jax.numpy as jnp
-            from jimgw.core.single_event.detector import get_ET, get_ET_2L
-            from jimgw.core.single_event.time_utils import cached_greenwich_mean_sidereal_time
-
-            text = " ".join(str(d).lower() for d in cfg["data"].get("detectors", []))
-            name = detectors or ("ET_2L" if ("2l" in text or "et_l" in text) else "ET")
-            ifos = {"ET_2L": get_ET_2L, "ET": get_ET}[name]()
-            gmst = cached_greenwich_mean_sidereal_time(cfg["data"]["trigger_time"])
+            _, ifos, gmst, jnp, _ = detector_context(folder, detectors)
             ra, dec = jnp.float64(inj["ra"]), jnp.float64(inj["dec"])
             cands = [float(inj["t_c"] + ifo.delay_from_geocenter(ra, dec, gmst))
                      for ifo in ifos]
             tname = next(n for n in names if n.lower() == "t_det")
             if samples is not None and tname in samples:
                 lo, hi = np.percentile(samples[tname], [1, 99])
-                print(f"t_det candidates per detector ({name}): {cands}; "
+                print(f"t_det candidates per detector: {cands}; "
                       f"posterior 1-99%: [{lo:.5f}, {hi:.5f}]")
             inj["t_det"] = cands[ref_ifo]
         except Exception as error:
@@ -246,25 +328,15 @@ def fisher_p_value(samples, truth, pick_best=False):
     return float(combine_pvalues(np.clip(pvals, 1e-300, 1), "fisher").pvalue)
 
 
-def jsd(a, b, bins=50):
-    """Jensen-Shannon divergence of two 1D sample sets, in millibits."""
-    edges = np.linspace(min(a.min(), b.min()), max(a.max(), b.max()), bins + 1)
-    p = np.histogram(a, edges)[0] / a.size
-    q = np.histogram(b, edges)[0] / b.size
-    m = 0.5 * (p + q)
-
-    def kl(x):
-        nz = x > 0
-        return np.sum(x[nz] * np.log2(x[nz] / m[nz]))
-
-    return 500 * (kl(p) + kl(q))
+def shift_sigma(a, b):
+    """Difference of posterior means in units of the reference posterior's std."""
+    return abs(a.mean() - b.mean()) / b.std()
 
 
-def noise_floor(ref, n, trials=100):
-    """95th percentile JSD expected from finite sample size alone."""
+def noise_floor(ref, n, trials=200):
+    """95th percentile of the shift expected from finite sample size alone."""
     rng = np.random.default_rng(2)
-    return np.percentile([jsd(rng.choice(ref, ref.size), rng.choice(ref, n))
-                          for _ in range(trials)], 95)
+    return np.percentile([shift_sigma(rng.choice(ref, n), ref) for _ in range(trials)], 95)
 
 
 def inspect(root):
@@ -302,11 +374,14 @@ def main():
     parser.add_argument("--reference", nargs=2, type=int, metavar=("STEPS", "SWEEPS"),
                         help="reference run (default: largest steps and sweeps)")
     parser.add_argument("--out", type=Path, default=Path("comparison"))
+    parser.add_argument("--reference-dir", type=Path, metavar="DIR",
+                        help="use a run outside the grid as reference: a folder with the same "
+                             "files (samples.npz, config.final.toml, ...), or a folder holding one such run")
     parser.add_argument("--pick-best-sided", action="store_true",
                         help="per parameter use whichever of the one- or two-sided credible "
                              "levels gives the higher KS p-value, as make_pp_plot.py does")
     parser.add_argument("--ref-ifo", type=int, default=0,
-                        help="detector index used for the t_det truth (default 0)")
+                        help="detector index used for t_det conversion and truth (default 0)")
     parser.add_argument("--detectors", choices=["ET_2L", "ET"], default=None,
                         help="detector geometry for t_det truth (default: infer from config)")
     args = parser.parse_args()
@@ -332,34 +407,71 @@ def main():
     if not runs:
         raise SystemExit("No runs loaded. Try --inspect.")
 
-    ref_key = tuple(args.reference) if args.reference else max(runs, key=lambda k: (k[0] * k[1], k))
-    if ref_key not in runs:
-        raise SystemExit(f"Reference run {ref_key} was not loaded.")
-    ref = runs[ref_key][0]
+    if args.reference_dir:
+        base = args.reference_dir.expanduser()
+        if (base / "samples.npz").exists():
+            ref_folder = base
+        else:
+            found = sorted(p.parent for p in base.rglob("samples.npz"))
+            if len(found) != 1:
+                raise SystemExit(f"--reference-dir: expected one run below {base}, found {len(found)}"
+                                 + "".join(f"\n  {p}" for p in found[:5]))
+            ref_folder = found[0]
+        ref_key, ref_label = None, f"reference: {ref_folder.name[:30]}"
+        ref_samples, ref_meta = load(ref_folder / "samples.npz")
+        ref = ref_samples
+    else:
+        ref_key = tuple(args.reference) if args.reference else max(runs, key=lambda k: (k[0] * k[1], k))
+        if ref_key not in runs:
+            raise SystemExit(f"Reference run {ref_key} was not loaded.")
+        ref = runs[ref_key][0]
+        ref_folder = folders[ref_key]
+        ref_label = f"steps {ref_key[0]}, sweeps {ref_key[1]} (reference)"
+
+    # Compare arrival times in the same coordinate. Some runs store detector
+    # arrival time (t_det), while others store geocenter time (t_c). When the
+    # reference has t_det, derive it for each t_c run using that run's sky samples
+    # and detector configuration before computing common parameters or shifts.
+    ref_tdet_key = find_key(ref, "t_det")
+    if ref_tdet_key is not None:
+        for key, (samples, _) in sorted(runs.items()):
+            run_tdet_key = find_key(samples, "t_det")
+            if run_tdet_key is not None:
+                if run_tdet_key != ref_tdet_key:
+                    samples[ref_tdet_key] = np.asarray(samples[run_tdet_key], dtype=float)
+                continue
+            if find_key(samples, "t_c", "tc", "geocent_time") is None:
+                continue
+            try:
+                add_detector_time_posterior(samples, folders[key], args.ref_ifo,
+                                            args.detectors, ref_tdet_key)
+                print(f"steps={key[0]} sweeps={key[1]}: converted t_c posterior to {ref_tdet_key}")
+            except Exception as error:
+                print(f"steps={key[0]} sweeps={key[1]}: could not convert t_c to t_det: {error}")
+
     args.out.mkdir(exist_ok=True)
-    print(f"\nReference: steps={ref_key[0]} sweeps={ref_key[1]}")
+    print(f"\nReference: {ref_label} ({ref_folder})")
 
     rows, floors = [], {}
     for key, (samples, meta) in sorted(runs.items()):
         common = [p for p in ref if p in samples]
-        div = {p: jsd(samples[p], ref[p]) for p in common}
+        div = {p: shift_sigma(samples[p], ref[p]) for p in common}
         worst = max(div, key=div.get) if div and key != ref_key else ""
         row = {"steps_per_dim": key[0], "gibbs_sweeps": key[1],
                "n_samples": min((samples[p].size for p in common), default=0),
                "log_evidence": meta.get("log_evidence"),
                "log_evidence_err": meta.get("log_evidence_err"),
                "sampling_time_s": meta.get("sampling_time"),
-               "n_likelihood": meta.get("num_likelihood_evaluations"),
-               "max_jsd_mbit": div.get(worst), "worst_parameter": worst,
-               "noise_floor_mbit": None}
+               "max_shift_sigma": div.get(worst), "worst_parameter": worst,
+               "noise_floor_sigma": None}
         if worst:
             floors[key] = noise_floor(ref[worst], samples[worst].size)
-            row["noise_floor_mbit"] = floors[key]
+            row["noise_floor_sigma"] = floors[key]
         truth_k = read_injection(folders[key], list(samples), samples,
                                  args.ref_ifo, args.detectors)
         row["fisher_p"] = fisher_p_value(samples, truth_k, args.pick_best_sided)
         for p in ref:
-            row[f"jsd_{p}"] = div.get(p)
+            row[f"shift_{p}"] = div.get(p)
         rows.append(row)
 
     with open(args.out / "summary.csv", "w", newline="") as f:
@@ -370,14 +482,14 @@ def main():
     # One large figure: heatmaps on top, marginals below
     steps = sorted({k[0] for k in runs})
     sweeps = sorted({k[1] for k in runs})
-    heat = [("max_jsd_mbit", "Max JSD vs reference [mbit]"),
+    heat = [("max_shift_sigma", "Max posterior shift vs reference [sigma]"),
             ("log_evidence", "log evidence"),
             ("sampling_time_s", "Sampling time [s]"),
-            ("n_likelihood", "Likelihood evaluations"),
             ("fisher_p", "Fisher p-value (log colour scale)")]
     shown = [k for k in sorted(runs) if k[0] == k[1] or k == ref_key]
-    truth = read_injection(folders[ref_key], list(ref), ref, args.ref_ifo, args.detectors)
-    ncols = 5
+    truth = (read_injection(ref_folder, list(ref), ref, args.ref_ifo, args.detectors)
+             or read_injection(folders[min(runs)], list(ref), ref, args.ref_ifo, args.detectors))
+    ncols = 4
     nrows = int(np.ceil(len(ref) / ncols))
     fig = plt.figure(figsize=(5.5 * ncols, 4.8 + 3.6 * nrows), constrained_layout=True)
     gs = fig.add_gridspec(1 + nrows, ncols, height_ratios=[1.35] + [1] * nrows)
@@ -406,6 +518,9 @@ def main():
     missing, first = [], next(iter(ref))
     for n, p in enumerate(ref):
         ax = fig.add_subplot(gs[1 + n // ncols, n % ncols])
+        if ref_key is None and p in ref:
+            ax.hist(ref[p], bins=50, density=True, histtype="stepfilled", color="gray",
+                    alpha=0.35, label=ref_label)
         for k in shown:
             if p in runs[k][0]:
                 ax.hist(runs[k][0][p], bins=50, density=True, histtype="step",
