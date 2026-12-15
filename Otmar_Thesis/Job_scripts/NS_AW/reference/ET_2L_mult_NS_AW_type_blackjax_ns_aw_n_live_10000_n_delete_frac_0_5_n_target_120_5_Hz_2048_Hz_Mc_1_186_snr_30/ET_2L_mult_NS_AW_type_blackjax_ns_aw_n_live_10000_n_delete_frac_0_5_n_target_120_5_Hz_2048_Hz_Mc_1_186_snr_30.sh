@@ -5,7 +5,7 @@
 #SBATCH --gpus=1
 #SBATCH --partition=gpu_h100
 #SBATCH --mem=30G
-#SBATCH -t 40:00:00
+#SBATCH -t 03:00:00
 #SBATCH --output=slurm-ET_2L_mult_NS_AW_type_blackjax_ns_aw_n_live_10000_n_delete_frac_0_5_n_target_120_5_Hz_2048_Hz_Mc_1_186_snr_30.out
 
 # Silence the JAX cache warning
