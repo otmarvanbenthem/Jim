@@ -17,7 +17,7 @@ from scipy.stats import combine_pvalues, kstest, percentileofscore, uniform
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.colors import LogNorm
+from matplotlib.colors import LinearSegmentedColormap
 
 PATTERN = re.compile(r"num_inner_steps_per_dim_(\d+)_num_gibbs_sweeps_(\d+)_")
 SKIP = {"logl", "logl_birth", "log_likelihood", "log_prior", "log_posterior", "nlive", "weights", "weight", ""}
@@ -425,6 +425,7 @@ def main():
         if ref_key not in runs:
             raise SystemExit(f"Reference run {ref_key} was not loaded.")
         ref = runs[ref_key][0]
+        ref_meta = runs[ref_key][1]
         ref_folder = folders[ref_key]
         ref_label = f"steps {ref_key[0]}, sweeps {ref_key[1]} (reference)"
 
@@ -462,6 +463,12 @@ def main():
                "log_evidence": meta.get("log_evidence"),
                "log_evidence_err": meta.get("log_evidence_err"),
                "sampling_time_s": meta.get("sampling_time"),
+               "speedup_vs_reference": (
+                   ref_meta.get("sampling_time") / meta["sampling_time"]
+                   if ref_meta.get("sampling_time") is not None
+                   and meta.get("sampling_time") is not None
+                   and meta["sampling_time"] > 0 else None
+               ),
                "max_shift_sigma": div.get(worst), "worst_parameter": worst,
                "noise_floor_sigma": None}
         if worst:
@@ -485,23 +492,26 @@ def main():
     heat = [("max_shift_sigma", "Max posterior shift vs reference [sigma]"),
             ("log_evidence", "log evidence"),
             ("sampling_time_s", "Sampling time [s]"),
-            ("fisher_p", "Fisher p-value (log colour scale)")]
-    # Select the 10 runs with the lowest maximum posterior shift
-    top10 = sorted(
-        (row for row in rows if row["max_shift_sigma"] is not None),
-        key=lambda row: row["max_shift_sigma"]
-    )[:5]
-
+            ("speedup_vs_reference", "Speedup vs reference (×)")]
+    # Plot the five non-reference runs with the smallest maximum posterior
+    # shift, always overlaid with the reference posterior.
+    ranked_rows = sorted(
+        (row for row in rows
+         if row["max_shift_sigma"] is not None
+         and np.isfinite(row["max_shift_sigma"])),
+        key=lambda row: row["max_shift_sigma"],
+    )
     shown = [
         (row["steps_per_dim"], row["gibbs_sweeps"])
-        for row in top10
+        for row in ranked_rows[:5]
     ]
-
-    print("\nTop 10 runs with lowest maximum posterior shift:")
-    for i, row in enumerate(top10, 1):
-        print(f"{i:2d}. Steps={row['steps_per_dim']:4d}, "
-            f"Sweeps={row['gibbs_sweeps']:4d}, "
-            f"Max shift={row['max_shift_sigma']:.4f} sigma")
+    print("\nRuns plotted in posterior marginals (lowest max posterior shifts):")
+    for key in shown:
+        row = next(r for r in rows
+                   if r["steps_per_dim"] == key[0]
+                   and r["gibbs_sweeps"] == key[1])
+        print(f"  steps={key[0]}, sweeps={key[1]}: "
+              f"max shift={row['max_shift_sigma']:.4g} sigma")
     truth = (read_injection(ref_folder, list(ref), ref, args.ref_ifo, args.detectors)
              or read_injection(folders[min(runs)], list(ref), ref, args.ref_ifo, args.detectors))
     ncols = 4
@@ -519,8 +529,30 @@ def main():
             ax.text(0.5, 0.5, f"{title}\nnot available", ha="center", va="center")
             ax.axis("off")
             continue
-        norm = LogNorm(vmin=1e-10, vmax=1) if column == "fisher_p" else None
-        image = ax.imshow(np.clip(grid, 1e-300, None) if norm else grid, origin="lower", norm=norm)
+        if column == "speedup_vs_reference":
+            finite = grid[np.isfinite(grid)]
+            vmin, vmax = float(finite.min()), float(finite.max())
+            if vmin < 1 and vmax > 1:
+                # All values below 1× are red; values above 1× shade from
+                # pale yellow (at 1×) to green as the speedup increases.
+                threshold = (1 - vmin) / (vmax - vmin)
+                epsilon = min(1e-3, (1 - threshold) / 2)
+                cmap = LinearSegmentedColormap.from_list(
+                    "speedup_red_below_one",
+                    [(0.0, "red"), (threshold, "red"),
+                     (threshold + epsilon, "#fff2cc"), (1.0, "#238b45")],
+                )
+            elif vmin < 1:
+                # If every available run is slower than the reference, show
+                # the whole available grid in red.
+                cmap = LinearSegmentedColormap.from_list(
+                    "speedup_all_below_one", ["red", "red"]
+                )
+            else:
+                cmap = "viridis"
+            image = ax.imshow(grid, origin="lower", cmap=cmap, vmin=vmin, vmax=vmax)
+        else:
+            image = ax.imshow(grid, origin="lower")
         for (i, j), v in np.ndenumerate(grid):
             if np.isfinite(v):
                 ax.text(j, i, f"{v:.3g}", ha="center", va="center", fontsize=8,
@@ -533,7 +565,7 @@ def main():
     missing, first = [], next(iter(ref))
     for n, p in enumerate(ref):
         ax = fig.add_subplot(gs[1 + n // ncols, n % ncols])
-        if ref_key is None and p in ref:
+        if p in ref:
             ax.hist(ref[p], bins=50, density=True, histtype="stepfilled", color="gray",
                     alpha=0.35, label=ref_label)
         for k in shown:
