@@ -303,15 +303,24 @@ def truth_for(sample_name, inj):
     return None
 
 
-def shift_sigma(a, b):
-    """Difference of posterior means in units of the reference posterior's std."""
-    return abs(a.mean() - b.mean()) / b.std()
+def js_divergence(a, b, bins=50):
+    """Jensen-Shannon divergence in bits between two 1D sample sets on shared bins.
+    0 means identical histograms, 1 means no overlap."""
+    edges = np.histogram_bin_edges(np.concatenate([a, b]), bins=bins)
+    p = np.histogram(a, edges)[0] / a.size
+    q = np.histogram(b, edges)[0] / b.size
+    m = (p + q) / 2
+    kl = lambda x: np.sum(x[x > 0] * np.log2(x[x > 0] / m[x > 0]))
+    return float((kl(p) + kl(q)) / 2)
 
 
-def noise_floor(ref, n, trials=200):
-    """95th percentile of the shift expected from finite sample size alone."""
+def noise_floor(ref, params, n, trials=200):
+    """95th percentile of the max JS divergence over params expected from finite sample size
+    alone: both sets are drawn from the reference, with the run's and the reference's size."""
     rng = np.random.default_rng(2)
-    return np.percentile([shift_sigma(rng.choice(ref, n), ref) for _ in range(trials)], 95)
+    return float(np.percentile(
+        [max(js_divergence(rng.choice(ref[p], n), rng.choice(ref[p], ref[p].size))
+             for p in params) for _ in range(trials)], 95))
 
 
 def main():
@@ -394,10 +403,10 @@ def main():
     args.out.mkdir(exist_ok=True)
     print(f"\nReference: {ref_label} ({ref_folder})")
 
-    rows, floors = [], {}
+    rows = []
     for key, (samples, meta) in sorted(runs.items()):
         common = [p for p in ref if p in samples]
-        div = {p: shift_sigma(samples[p], ref[p]) for p in common}
+        div = {p: js_divergence(samples[p], ref[p]) for p in common}
         worst = max(div, key=div.get) if div and key != ref_key else ""
         row = {"steps_per_dim": key[0], "gibbs_sweeps": key[1],
                "n_samples": min((samples[p].size for p in common), default=0),
@@ -410,51 +419,54 @@ def main():
                    and meta.get("sampling_time") is not None
                    and meta["sampling_time"] > 0 else None
                ),
-               "max_shift_sigma": div.get(worst), "worst_parameter": worst,
-               "noise_floor_sigma": None}
+               "max_js_bits": div.get(worst), "worst_parameter": worst,
+               "noise_floor_bits": None}
         if worst:
-            floors[key] = noise_floor(ref[worst], samples[worst].size)
-            row["noise_floor_sigma"] = floors[key]
+            row["noise_floor_bits"] = noise_floor(ref, common, row["n_samples"])
         for p in ref:
-            row[f"shift_{p}"] = div.get(p)
+            row[f"js_{p}"] = div.get(p)
         rows.append(row)
 
 
-    # One large figure: heatmaps on top, marginals below
+    # One large figure: marginals on the left, heatmaps stacked on the right
     steps = sorted({k[0] for k in runs})
     sweeps = sorted({k[1] for k in runs})
-    heat = [("max_shift_sigma", "Max posterior shift vs reference [sigma]"),
+    heat = [("max_js_bits", "Max JS divergence vs reference [bits]\n(noise floor in brackets)"),
             ("log_evidence", "log evidence"),
             ("sampling_time_s", "Sampling time [s]"),
             ("speedup_vs_reference", "Speedup vs reference (×)")]
-    # Plot the five non-reference runs with the smallest maximum posterior
-    # shift, always overlaid with the reference posterior.
+    # Plot the five non-reference runs with the best overlap (smallest maximum
+    # JS divergence), always overlaid with the reference posterior.
     ranked_rows = sorted(
         (row for row in rows
-         if row["max_shift_sigma"] is not None
-         and np.isfinite(row["max_shift_sigma"])),
-        key=lambda row: row["max_shift_sigma"],
+         if row["max_js_bits"] is not None
+         and np.isfinite(row["max_js_bits"])),
+        key=lambda row: row["max_js_bits"],
     )
     shown = [
         (row["steps_per_dim"], row["gibbs_sweeps"])
         for row in ranked_rows[:5]
     ]
-    print("\nRuns plotted in posterior marginals (lowest max posterior shifts):")
+    print("\nRuns plotted in posterior marginals (best overlap, lowest max JS divergence):")
     for key in shown:
         row = next(r for r in rows
                    if r["steps_per_dim"] == key[0]
                    and r["gibbs_sweeps"] == key[1])
         print(f"  steps={key[0]}, sweeps={key[1]}: "
-              f"max shift={row['max_shift_sigma']:.4g} sigma")
+              f"max JS={row['max_js_bits']:.4g} bits ({row['worst_parameter']}), "
+              f"noise floor={row['noise_floor_bits']:.4g} bits")
     truth = (read_injection(ref_folder, list(ref), ref, args.ref_ifo, args.detectors)
              or read_injection(folders[min(runs)], list(ref), ref, args.ref_ifo, args.detectors))
     ncols = 4
     nrows = int(np.ceil(len(ref) / ncols))
-    fig = plt.figure(figsize=(5.5 * ncols, 4.8 + 3.6 * nrows), constrained_layout=True)
-    gs = fig.add_gridspec(1 + nrows, ncols, height_ratios=[1.35] + [1] * nrows)
+    height = max(3.6 * nrows, 4.0 * len(heat))
+    fig = plt.figure(figsize=(4.5 * ncols + 6, height), constrained_layout=True)
+    left, right = fig.subfigures(1, 2, width_ratios=[4.5 * ncols, 6])
+    gs = left.add_gridspec(nrows, ncols)
+    heat_gs = right.add_gridspec(len(heat), 1)
 
     for col, (column, title) in enumerate(heat):
-        ax = fig.add_subplot(gs[0, col])
+        ax = right.add_subplot(heat_gs[col, 0])
         grid = np.full((len(steps), len(sweeps)), np.nan)
         for row in rows:
             if row[column] is not None:
@@ -465,8 +477,8 @@ def main():
             continue
         finite = grid[np.isfinite(grid)]
         vmin, vmax = float(finite.min()), float(finite.max())
-        if column == "max_shift_sigma":
-            # Smaller posterior shifts are better: green at the low end.
+        if column == "max_js_bits":
+            # Smaller divergences are better: green at the low end.
             image = ax.imshow(grid, origin="lower", cmap="RdYlGn_r",
                               vmin=vmin, vmax=vmax)
         elif column == "log_evidence":
@@ -500,16 +512,21 @@ def main():
             image = ax.imshow(grid, origin="lower")
         for (i, j), v in np.ndenumerate(grid):
             if np.isfinite(v):
-                ax.text(j, i, f"{v:.3g}", ha="center", va="center", fontsize=8,
+                label = f"{v:.3g}"
+                if column == "max_js_bits":
+                    floor = next(r["noise_floor_bits"] for r in rows
+                                 if (r["steps_per_dim"], r["gibbs_sweeps"]) == (steps[i], sweeps[j]))
+                    label += f"\n({floor:.2g})"
+                ax.text(j, i, label, ha="center", va="center", fontsize=8,
                         bbox=dict(facecolor="white", alpha=0.7, lw=0))
         ax.set(xticks=range(len(sweeps)), xticklabels=sweeps, yticks=range(len(steps)),
                yticklabels=steps, xlabel="Gibbs sweeps", ylabel="Inner steps per dim",
                title=title)
-        fig.colorbar(image, ax=ax)
+        right.colorbar(image, ax=ax)
 
     missing, first = [], next(iter(ref))
     for n, p in enumerate(ref):
-        ax = fig.add_subplot(gs[1 + n // ncols, n % ncols])
+        ax = left.add_subplot(gs[n // ncols, n % ncols])
         if p in ref:
             ax.hist(ref[p], bins=50, density=True, histtype="stepfilled", color="gray",
                     alpha=0.35, label=ref_label)

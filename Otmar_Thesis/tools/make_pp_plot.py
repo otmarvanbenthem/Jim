@@ -27,9 +27,9 @@ from tqdm import tqdm
 ### SETTINGS ###
 ################
 
-DATA_DIR = "/home/otmar-van-benthem/Documents/DATA/"
+DATA_DIR = "/home/otmar/Documents/DATA/SwiG/batch/"
 
-OUT_DIR = "/home/otmar-van-benthem/Documents/Jim/Otmar_Thesis/Figures/pp_plot/"
+OUT_DIR = "/home/otmar/Documents/Jim/Otmar_Thesis/Figures/pp_plot/"
 
 # Set to False if you do not have a LaTeX installation
 USE_TEX = True
